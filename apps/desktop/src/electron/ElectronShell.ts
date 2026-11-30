@@ -5,12 +5,15 @@ import {
   remoteSchemeForEditor,
   type SystemSettingsPane,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 
 import * as Electron from "electron";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- This native shell adapter owns a bounded Windows helper.
+import * as NodeChildProcess from "node:child_process";
 
 // Remote editor deep links and local editor file links must reach the OS handler.
 const SAFE_WEB_PROTOCOLS = new Set(["http:", "https:"]);
@@ -73,6 +76,36 @@ export const parseWebExternalUrl = (rawUrl: unknown): Option.Option<string> =>
     SAFE_WEB_PROTOCOLS.has(new URL(url).protocol),
   );
 
+// Use the existing Explorer desktop so handlers inherit the Windows session's environment,
+// not T3's (which a portable launcher may point at an isolated profile).
+const OPEN_WEB_URL_WITH_EXPLORER = `
+$ErrorActionPreference = 'Stop'
+$shell = New-Object -ComObject Shell.Application
+$desktopHwnd = 0
+$desktop = $shell.Windows().FindWindowSW(0, 0, 8, [ref]$desktopHwnd, 1)
+if (-not $desktop) { exit 1 }
+$desktop.Document.Application.ShellExecute($env:T3CODE_EXTERNAL_LINK_URL, '', '', 'open', 1)
+`;
+
+function openWebUrlWithExplorer(url: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const systemRoot = env.SystemRoot ?? env.WINDIR;
+  if (!systemRoot) return Promise.resolve(false);
+
+  const powershell = `${systemRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+  return new Promise((resolve) => {
+    NodeChildProcess.execFile(
+      powershell,
+      ["-NoProfile", "-NonInteractive", "-Sta", "-Command", OPEN_WEB_URL_WITH_EXPLORER],
+      {
+        env: { ...env, T3CODE_EXTERNAL_LINK_URL: url },
+        timeout: 5_000,
+        windowsHide: true,
+      },
+      (error) => resolve(error === null),
+    );
+  });
+}
+
 export class ElectronShell extends Context.Service<
   ElectronShell,
   {
@@ -84,17 +117,23 @@ export class ElectronShell extends Context.Service<
 
 /** @public */
 export const make = ElectronShell.of({
-  openExternal: Effect.fn("ElectronShell.openExternal")(function (rawUrl) {
-    return Option.match(parseSafeExternalUrl(rawUrl), {
-      onNone: () => Effect.succeed(false),
-      onSome: (externalUrl) =>
-        Effect.promise(() =>
-          Electron.shell.openExternal(externalUrl).then(
-            () => true,
-            () => false,
-          ),
-        ),
-    });
+  openExternal: Effect.fn("ElectronShell.openExternal")(function* (rawUrl) {
+    const parsed = parseSafeExternalUrl(rawUrl);
+    if (Option.isNone(parsed)) return false;
+    const url = parsed.value;
+    if (
+      (yield* HostProcess.Platform) === "win32" &&
+      SAFE_WEB_PROTOCOLS.has(new URL(url).protocol)
+    ) {
+      const env = yield* HostProcess.Environment;
+      if (yield* Effect.promise(() => openWebUrlWithExplorer(url, env))) return true;
+    }
+    return yield* Effect.promise(() =>
+      Electron.shell.openExternal(url).then(
+        () => true,
+        () => false,
+      ),
+    );
   }),
   openSystemSettings: Effect.fn("ElectronShell.openSystemSettings")(function (pane) {
     return Effect.promise(() =>

@@ -1,11 +1,16 @@
 import { assert, describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { beforeEach, vi } from "vite-plus/test";
 
-const { openExternalMock, writeTextMock } = vi.hoisted(() => ({
+const { execFileMock, openExternalMock, writeTextMock } = vi.hoisted(() => ({
+  execFileMock: vi.fn(),
   openExternalMock: vi.fn(),
   writeTextMock: vi.fn(),
 }));
+
+vi.mock("node:child_process", () => ({ execFile: execFileMock }));
 
 vi.mock("electron", () => ({
   shell: {
@@ -18,13 +23,78 @@ vi.mock("electron", () => ({
 
 import * as ElectronShell from "./ElectronShell.ts";
 
+const windowsLayer = Layer.mergeAll(
+  ElectronShell.layer,
+  Layer.succeed(HostProcess.Platform, "win32"),
+  Layer.succeed(HostProcess.Environment, { SystemRoot: "C:\\Windows" }),
+);
+
 describe("ElectronShell", () => {
   beforeEach(() => {
+    execFileMock.mockReset();
     openExternalMock.mockReset();
     writeTextMock.mockReset();
   });
 
-  it.effect("opens remote SSH editor URLs", () =>
+  it.effect(
+    "hands Windows web links to Explorer without interpolating the URL into a command",
+    () =>
+      Effect.gen(function* () {
+        execFileMock.mockImplementation((_file, _args, _options, done) => done(null));
+        openExternalMock.mockResolvedValue(undefined);
+
+        const urls = ["http://localhost:3000/", "https://example.com/?q=$test&value=%22%20#anchor"];
+        const electronShell = yield* ElectronShell.ElectronShell;
+        const results = yield* Effect.forEach(urls, (url) => electronShell.openExternal(url));
+
+        assert.deepEqual(results, [true, true]);
+        assert.equal(openExternalMock.mock.calls.length, 0);
+        assert.deepEqual(
+          execFileMock.mock.calls.map(([file, args, options]) => [
+            file,
+            args.some((arg: string) => arg.includes(options.env.T3CODE_EXTERNAL_LINK_URL)),
+            options.env.T3CODE_EXTERNAL_LINK_URL,
+          ]),
+          urls.map((url) => [
+            "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+            false,
+            url,
+          ]),
+        );
+      }).pipe(Effect.provide(windowsLayer)),
+  );
+
+  it.effect("falls back to Electron when Explorer cannot open a Windows web link", () =>
+    Effect.gen(function* () {
+      execFileMock.mockImplementation((_file, _args, _options, done) =>
+        done(new Error("No Explorer desktop")),
+      );
+      openExternalMock.mockResolvedValue(undefined);
+
+      const url = "https://example.com/";
+      const electronShell = yield* ElectronShell.ElectronShell;
+      assert.equal(yield* electronShell.openExternal(url), true);
+      assert.equal(execFileMock.mock.calls.length, 1);
+      assert.deepEqual(openExternalMock.mock.calls, [[url]]);
+    }).pipe(Effect.provide(windowsLayer)),
+  );
+
+  it.effect("uses Electron directly for web links outside Windows", () =>
+    Effect.gen(function* () {
+      openExternalMock.mockResolvedValue(undefined);
+
+      const url = "https://example.com/";
+      const electronShell = yield* ElectronShell.ElectronShell;
+      assert.equal(yield* electronShell.openExternal(url), true);
+      assert.equal(execFileMock.mock.calls.length, 0);
+      assert.deepEqual(openExternalMock.mock.calls, [[url]]);
+    }).pipe(
+      Effect.provide(ElectronShell.layer),
+      Effect.provideService(HostProcess.Platform, "linux"),
+    ),
+  );
+
+  it.effect("opens remote SSH editor URLs directly, including on Windows", () =>
     Effect.gen(function* () {
       openExternalMock.mockResolvedValue(undefined);
 
@@ -34,10 +104,11 @@ describe("ElectronShell", () => {
       );
 
       assert.equal(result, true);
+      assert.equal(execFileMock.mock.calls.length, 0);
       assert.deepEqual(openExternalMock.mock.calls, [
         ["vscode://vscode-remote/ssh-remote+user%40example.com/home/user/project"],
       ]);
-    }).pipe(Effect.provide(ElectronShell.layer)),
+    }).pipe(Effect.provide(windowsLayer)),
   );
 
   it.effect("opens the JetBrains Toolbox ssh deep link", () =>
