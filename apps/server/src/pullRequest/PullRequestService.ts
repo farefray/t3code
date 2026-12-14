@@ -141,6 +141,7 @@ const detailTimeToLive = (state: PullRequestState | undefined) =>
 const CHECKS_CACHE_TTL = Duration.seconds(15);
 const REPORTED_STATE_DEDUPE_MS = 5 * 60 * 1_000;
 const DIFF_CACHE_TTL = Duration.seconds(60);
+const EVERY_READ_SCOPE = "all";
 const COMMIT_DIFF_CACHE_TTL = Duration.minutes(10);
 const LIST_STATS_CACHE_TTL = Duration.seconds(60);
 const FILES_VIEWED_CACHE_TTL = Duration.seconds(15);
@@ -458,7 +459,12 @@ function nextListCursor(
   cursorAdvance = delivered.length,
   resumeAfter?: string,
 ): string | null {
-  if (fetched.length === 0) return null;
+  if (fetched.length === 0) {
+    // A host that filters rows itself can empty a whole slice and still have a place to resume.
+    if (resumeAfter === undefined) return null;
+    const boundary = previous?.updatedBefore ?? "1970-01-01T00:00:00.000Z";
+    return listCursorAt(previous, boundary, fetched, cursorAdvance, resumeAfter);
+  }
   // Use all fetched rows: a slice containing only duplicates must still advance to older rows.
   const oldest = fetched.reduce((left, right) => (right.updatedAt < left.updatedAt ? right : left));
   return listCursorAt(previous, oldest.updatedAt, fetched, cursorAdvance, resumeAfter);
@@ -737,6 +743,7 @@ function withRateLimitBackoff(
 }
 
 const FILTER_OPTIONS_LIMIT = 100;
+const compareFilterOptionKeys = new Intl.Collator(undefined, { sensitivity: "base" }).compare;
 
 /**
  * Exact matches first, then names that begin with the query, then the rest, so a short query
@@ -761,10 +768,10 @@ function rankFilterOptions<A>(
     }
   }
   const rank = (item: A) => {
+    if (query.length === 0) return 0;
     const texts = input
       .textsOf(item)
       .flatMap((text) => (text ? [foldPullRequestCompletionSearch(text)] : []));
-    if (query.length === 0) return 0;
     if (texts.includes(query)) return 0;
     if (texts.some((text) => text.startsWith(query))) return 1;
     if (texts.some((text) => text.includes(query))) return 2;
@@ -778,9 +785,7 @@ function rankFilterOptions<A>(
     .toSorted(
       (left, right) =>
         left.score - right.score ||
-        (input.hostOrder === true
-          ? 0
-          : left.key.localeCompare(right.key, undefined, { sensitivity: "base" })),
+        (input.hostOrder === true ? 0 : compareFilterOptionKeys(left.key, right.key)),
     );
   return {
     items: ranked.slice(0, FILTER_OPTIONS_LIMIT).map(({ item }) => item),
@@ -859,7 +864,7 @@ export const make = Effect.gen(function* () {
   const linkedThreadRefreshes = yield* SubscriptionRef.make(0);
   const registry = yield* PullRequestProviderRegistry.PullRequestProviderRegistry;
   const requirementOf: UnavailableRequirementOf = (kind) =>
-    registry.get(kind)?.unavailableRequirement;
+    registry.loaded().find((provider) => provider.kind === kind)?.unavailableRequirement;
   const toPullRequestError = toPullRequestErrorWith(requirementOf);
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const projects = yield* ProjectService.ProjectService;
@@ -1175,7 +1180,7 @@ export const make = Effect.gen(function* () {
         if (projectIds === undefined) refinedProjectIdsByHost.set(host, [project.id]);
         else projectIds.push(project.id);
       }
-      const registered = registry.get(kind);
+      const registered = yield* registry.get(kind);
       const api = registered?.servesHost?.(host) === false ? null : registered;
       if (api !== null) {
         const roots = viewerRoots.get(host);
@@ -1335,7 +1340,7 @@ export const make = Effect.gen(function* () {
             if (route === undefined) {
               return Effect.gen(function* () {
                 const publicHost = sourceControlDefinitions.findByPublicHost(host);
-                const api = publicHost === undefined ? null : registry.get(publicHost.kind);
+                const api = publicHost === undefined ? null : yield* registry.get(publicHost.kind);
                 if (publicHost !== undefined && api?.readsPublicHostWithoutCheckout) {
                   const selected = yield* projects.getShell(ref.projectId).pipe(
                     Effect.mapError(
@@ -1364,7 +1369,7 @@ export const make = Effect.gen(function* () {
                 }
                 const owner =
                   publicHost ?? sourceControlDefinitions.findByRepositoryKey(referenceKey);
-                const readable = owner === undefined ? null : registry.get(owner.kind);
+                const readable = owner === undefined ? null : yield* registry.get(owner.kind);
                 if (
                   readable !== null &&
                   !readable.readsPublicHostWithoutCheckout &&
@@ -1504,29 +1509,34 @@ export const make = Effect.gen(function* () {
         SourceControlProviderKind,
         ReadonlyArray<string>,
       ];
-      const registered = registry.get(kind);
-      if (registered === null) {
-        return Effect.die(new Error(`Missing pull request provider: ${kind}`));
-      }
-      const api = withRateLimitBackoff(registered, host, rateLimits, { viewerAllowsPause: true });
-      return Effect.firstSuccessOf(roots.map((cwd) => api.getViewer({ cwd, host }))).pipe(
-        Effect.map((viewer) => ({
-          host,
-          kind,
-          viewer: viewer as string | null,
-          error: null as PullRequestProviderError | null,
-        })),
-        Effect.tap((result) =>
-          Effect.map(Clock.currentTimeMillis, (at) => viewersByHost.set(host, { at, result })),
-        ),
-        Effect.catch((error) =>
-          Effect.succeed({
-            host,
-            kind,
-            viewer: null,
-            error,
-          }),
-        ),
+      return registry.get(kind).pipe(
+        Effect.flatMap((registered) => {
+          if (registered === null) {
+            return Effect.die(new Error(`Missing pull request provider: ${kind}`));
+          }
+          const api = withRateLimitBackoff(registered, host, rateLimits, {
+            viewerAllowsPause: true,
+          });
+          return Effect.firstSuccessOf(roots.map((cwd) => api.getViewer({ cwd, host }))).pipe(
+            Effect.map((viewer) => ({
+              host,
+              kind,
+              viewer: viewer as string | null,
+              error: null as PullRequestProviderError | null,
+            })),
+            Effect.tap((result) =>
+              Effect.map(Clock.currentTimeMillis, (at) => viewersByHost.set(host, { at, result })),
+            ),
+            Effect.catch((error) =>
+              Effect.succeed({
+                host,
+                kind,
+                viewer: null,
+                error,
+              }),
+            ),
+          );
+        }),
       );
     },
     {
@@ -2014,10 +2024,8 @@ export const make = Effect.gen(function* () {
   )(function* (input) {
     const host = input.host.toLowerCase();
     const { supported } = yield* listWorkspaceProjects({ host });
-    const project = supported.find(
-      (candidate) => registry.get(candidate.api.kind)?.getRoutingIdentity !== undefined,
-    );
-    const api = project === undefined ? null : registry.get(project.api.kind);
+    const project = supported.find((candidate) => candidate.api.getRoutingIdentity !== undefined);
+    const api = project === undefined ? null : yield* registry.get(project.api.kind);
     if (project === undefined || api?.getRoutingIdentity === undefined) {
       return yield* new PullRequestUnavailableError({ reason: "provider-unsupported" });
     }
@@ -2040,7 +2048,7 @@ export const make = Effect.gen(function* () {
         detail: "The signed-in account could not be verified before starting the operation.",
       });
     const project = yield* requireProject(input).pipe(Effect.mapError(rejected));
-    const api = registry.get(project.api.kind);
+    const api = yield* registry.get(project.api.kind);
     if (
       api?.withVerifiedCredential === undefined ||
       input.host?.toLowerCase() !== project.host.toLowerCase()
@@ -2061,7 +2069,7 @@ export const make = Effect.gen(function* () {
 
   const routing = Effect.fn("PullRequestService.routing")(function* (input: PullRequestRef) {
     const project = yield* requireProject(input);
-    const api = registry.get(project.api.kind);
+    const api = yield* registry.get(project.api.kind);
     if (api?.getRoutingIdentity === undefined) {
       return yield* new PullRequestUnavailableError({ reason: "provider-unsupported" });
     }
@@ -2135,6 +2143,7 @@ export const make = Effect.gen(function* () {
     ...(changeRequest.autoMergeMethod === undefined
       ? {}
       : { autoMergeMethod: changeRequest.autoMergeMethod }),
+    ...(changeRequest.mergeQueue === undefined ? {} : { mergeQueue: changeRequest.mergeQueue }),
   });
 
   const summaryUncached: PullRequestService["Service"]["summary"] = (input) =>
@@ -2263,6 +2272,9 @@ export const make = Effect.gen(function* () {
             ...(changeRequest.autoMergeMethod === undefined
               ? {}
               : { autoMergeMethod: changeRequest.autoMergeMethod }),
+            ...(changeRequest.mergeQueue === undefined
+              ? {}
+              : { mergeQueue: changeRequest.mergeQueue }),
             ...(changeRequest.maintainerCanModify === undefined
               ? {}
               : { maintainerCanModify: changeRequest.maintainerCanModify }),
@@ -2272,6 +2284,9 @@ export const make = Effect.gen(function* () {
             ...(changeRequest.mergeQueueRemoval === undefined
               ? {}
               : { mergeQueueRemoval: changeRequest.mergeQueueRemoval }),
+            ...(changeRequest.reviewDecision === undefined
+              ? {}
+              : { reviewDecision: changeRequest.reviewDecision }),
             ...(changeRequest.visibility === undefined
               ? {}
               : { visibility: changeRequest.visibility }),
@@ -2569,21 +2584,20 @@ export const make = Effect.gen(function* () {
                           .removeAgentCreditsOnMerge,
                     ),
                     Effect.mapError(
-                      () =>
+                      (cause) =>
                         new PullRequestOperationError({
                           operation: "runAction",
                           detail: "Could not read merge settings.",
+                          cause,
                         }),
                     ),
                   )
                 : Effect.succeed(false);
             return pinnedHead(project, input, "runAction").pipe(
-              Effect.flatMap((expectedHeadSha) =>
-                Effect.map(mergeSettings, (removeAgentCreditsOnMerge) => ({
-                  expectedHeadSha,
-                  removeAgentCreditsOnMerge,
-                })),
-              ),
+              Effect.zipWith(mergeSettings, (expectedHeadSha, removeAgentCreditsOnMerge) => ({
+                expectedHeadSha,
+                removeAgentCreditsOnMerge,
+              })),
               Effect.flatMap(({ expectedHeadSha, removeAgentCreditsOnMerge }) =>
                 project.api
                   .runAction({
@@ -3366,6 +3380,7 @@ export const make = Effect.gen(function* () {
   // A shared monotonic counter prevents evicted scopes reusing epochs held by old entries.
   let epochCounter = 0;
   let listingsEpoch = 0;
+  let everyRefEpoch = 0;
   const refEpochs = new Map<string, number>();
   let refEpochFloor = 0;
   const repoRefEpochs = new Map<string, number>();
@@ -3412,6 +3427,7 @@ export const make = Effect.gen(function* () {
     const scope = refScope(ref);
     const repoRef = repoRefScope(ref);
     return Math.max(
+      everyRefEpoch,
       mergedEpochs.get(scope) ?? currentProjectOrRepoEpoch(ref),
       refEpochs.get(scope) ?? refEpochFloor,
       repoRef === null ? 0 : (repoRefEpochs.get(repoRef) ?? repoRefEpochFloor),
@@ -3610,6 +3626,7 @@ export const make = Effect.gen(function* () {
       repository: project.repository,
     });
     const payload = yield* readCache.get(key, encodedRead, [
+      EVERY_READ_SCOPE,
       `project:${input.projectId}`,
       refScope(input),
       ...(repoRef === null ? [] : [repoRef]),
@@ -4096,9 +4113,7 @@ export const make = Effect.gen(function* () {
         return staleDiff.dropExpired;
       }),
     ),
-    Effect.flatMap((stale) =>
-      Effect.map(Cache.keys(diffCache), (keys) => stale + Array.from(keys).length),
-    ),
+    Effect.zipWith(Cache.keys(diffCache), (stale, keys) => stale + Array.from(keys).length),
     Effect.map((held) => {
       if (held > 0) armDiffSweep();
     }),
@@ -4195,9 +4210,7 @@ export const make = Effect.gen(function* () {
           number,
         })),
       } as unknown as PullRequestListStatsInput).pipe(
-        Effect.flatMap((result) =>
-          Clock.currentTimeMillis.pipe(Effect.map((at) => ({ result, at }))),
-        ),
+        Effect.zipWith(Clock.currentTimeMillis, (result, at) => ({ result, at })),
       );
     },
     {
@@ -4264,8 +4277,8 @@ export const make = Effect.gen(function* () {
 
   const forgetProviderReads = (scope?: { readonly repository: string; readonly number?: number }) =>
     Effect.forEach(
-      registry.kinds,
-      (kind) => registry.get(kind)?.forgetChangeRequestReads?.(scope) ?? Effect.void,
+      registry.loaded(),
+      (provider) => provider.forgetChangeRequestReads?.(scope) ?? Effect.void,
       { discard: true },
     );
 
@@ -4497,7 +4510,9 @@ export const make = Effect.gen(function* () {
       return;
     }
     yield* forgetProviderReads();
+    yield* readCache.invalidate(EVERY_READ_SCOPE);
     listingsEpoch = ++epochCounter;
+    everyRefEpoch = listingsEpoch;
     everyFileRevisionEpoch = ++epochCounter;
     clearFullWorkspaceRepoIndex();
     viewersByHost.clear();

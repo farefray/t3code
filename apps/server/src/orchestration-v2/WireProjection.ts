@@ -27,6 +27,8 @@ import {
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
 
+import { graphemePrefix } from "../utils/graphemePrefix.ts";
+
 // A checkpoint over vendored or generated trees can list 15k+ files; the card needs a prefix.
 const MAX_WIRE_CHECKPOINT_FILES = 200;
 const MAX_DETAIL_STRING_BYTES = 32_768;
@@ -36,6 +38,8 @@ const COMPACT_REASONING_THRESHOLD_CHARS = 240;
 const COMPACT_REASONING_PREVIEW_CHARS = 200;
 const COMPACT_SUBAGENT_PROMPT_PREVIEW_CHARS = 280;
 const COMPACT_SUBAGENT_RESULT_PREVIEW_CHARS = 320;
+// Same link shape clients strip from subagent card text.
+const MARKDOWN_LINK = /!?\[([^\]]+)\]\((?:\\.|[^\\()]|\((?:\\.|[^\\()])*\))*\)/g;
 const TRUNCATION_MARKER = "\n… output truncated for transport";
 const TRUNCATION_MARKER_BYTES = Buffer.byteLength(TRUNCATION_MARKER, "utf8");
 
@@ -55,7 +59,6 @@ function isSettledTurnItemStatus(status: OrchestrationV2TurnItemStatus): boolean
 function compactSingleLinePreview(value: string, maxChars: number): string {
   let out = "";
   let pendingSpace = false;
-  let truncated = false;
   for (let index = 0; index < value.length; index += 1) {
     const ch = value[index]!;
     if (/\s/u.test(ch)) {
@@ -63,28 +66,13 @@ function compactSingleLinePreview(value: string, maxChars: number): string {
       continue;
     }
     if (pendingSpace) {
-      if (out.length >= maxChars) {
-        truncated = true;
-        break;
-      }
       out += " ";
       pendingSpace = false;
     }
-    if (out.length >= maxChars) {
-      truncated = true;
-      break;
-    }
     out += ch;
+    if (out.length > maxChars) break;
   }
-  if (!truncated) return out;
-  let end = Math.min(out.length, Math.max(0, maxChars - 1));
-  if (end > 0) {
-    const prev = out.charCodeAt(end - 1);
-    if (prev >= 0xd800 && prev <= 0xdbff) {
-      end -= 1;
-    }
-  }
-  return `${out.slice(0, end).trimEnd()}…`;
+  return out.length <= maxChars ? out : `${graphemePrefix(out, maxChars - 1).trimEnd()}…`;
 }
 
 // Preserve a leading `**Heading**\n` boundary so `liveThoughtLine` still extracts the heading.
@@ -149,7 +137,11 @@ function compactSettledSubagentBodies<T extends CompactableSubagent>(value: T): 
     value.result !== null &&
     value.result.length > COMPACT_SUBAGENT_RESULT_PREVIEW_CHARS
   ) {
-    nextResult = compactSingleLinePreview(value.result, COMPACT_SUBAGENT_RESULT_PREVIEW_CHARS);
+    // A long link destination would otherwise fill the preview and cut the text after it.
+    nextResult = compactSingleLinePreview(
+      value.result.replace(MARKDOWN_LINK, "$1"),
+      COMPACT_SUBAGENT_RESULT_PREVIEW_CHARS,
+    );
     nextResultOmitted = true;
   }
 
@@ -174,6 +166,27 @@ function compactSubagentRecordForWire(subagent: OrchestrationV2Subagent): Orches
   return compactSettledSubagentBodies(subagent);
 }
 
+function omitCheckpointRecordFiles(
+  checkpoint: OrchestrationV2Checkpoint,
+): OrchestrationV2Checkpoint {
+  if (checkpoint.files.length === 0) return checkpoint;
+  return {
+    ...checkpoint,
+    files: [],
+    filesTotal: checkpoint.filesTotal ?? computeCheckpointFilesTotal(checkpoint.files),
+  };
+}
+
+function omitCheckpointTurnItemFiles(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
+  if (item.type !== "checkpoint" || item.files.length === 0) return item;
+  return {
+    ...item,
+    files: [],
+    filesTotal: item.filesTotal ?? computeCheckpointFilesTotal(item.files),
+    filesOmitted: true,
+  };
+}
+
 function compactTurnItemBodyForWire(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {
     case "reasoning": {
@@ -196,18 +209,46 @@ function compactTurnItemBodyForWire(item: OrchestrationV2TurnItem): Orchestratio
     }
     case "subagent":
       return compactSettledSubagentBodies(item);
-    case "checkpoint": {
-      if (item.files.length === 0) return item;
-      return {
-        ...item,
-        files: [],
-        filesTotal: item.filesTotal ?? computeCheckpointFilesTotal(item.files),
-        filesOmitted: true,
-      };
-    }
+    case "checkpoint":
+      return omitCheckpointTurnItemFiles(item);
     default:
       return item;
   }
+}
+
+export function omitProjectionCheckpointFilesForWire(
+  projection: OrchestrationV2ThreadProjection,
+): OrchestrationV2ThreadProjection {
+  let checkpointsChanged = false;
+  const checkpoints = projection.checkpoints.map((checkpoint) => {
+    const next = omitCheckpointRecordFiles(checkpoint);
+    if (next !== checkpoint) checkpointsChanged = true;
+    return next;
+  });
+
+  const mapped = new Map<OrchestrationV2TurnItem, OrchestrationV2TurnItem>();
+  let itemsChanged = false;
+  const once = (item: OrchestrationV2TurnItem) => {
+    let next = mapped.get(item);
+    if (next === undefined) {
+      next = omitCheckpointTurnItemFiles(item);
+      mapped.set(item, next);
+      if (next !== item) itemsChanged = true;
+    }
+    return next;
+  };
+  const visibleTurnItems = projection.visibleTurnItems.map((row) => {
+    const item = once(row.item);
+    return item === row.item ? row : { ...row, item };
+  });
+  const turnItems = projection.turnItems.map(once);
+
+  if (!checkpointsChanged && !itemsChanged) return projection;
+  return {
+    ...projection,
+    ...(checkpointsChanged ? { checkpoints } : {}),
+    ...(itemsChanged ? { turnItems, visibleTurnItems } : {}),
+  };
 }
 
 /** Keeps shared `turnItems`/`visibleTurnItems` object identity so snapshot compaction still applies. */
