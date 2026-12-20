@@ -1084,7 +1084,7 @@ export function resolveWindowsServerAsarIgnoreGlobs(arch: typeof BuildArch.Type)
 }
 
 // The sidecar also ships Linux natives for the mounted WSL fallback (~120 files).
-export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 200;
+export const WINDOWS_PACKAGED_PAYLOAD_FILE_LIMIT = 500;
 export const WINDOWS_SERVER_RESOURCE_SOURCE_DIR = "apps/desktop/prod-resources/windows-server";
 export const WINDOWS_SERVER_EXTRA_RESOURCES = [
   {
